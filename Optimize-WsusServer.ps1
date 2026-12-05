@@ -6,9 +6,9 @@
 .DESCRIPTION
     Comprehensive Windows Server Update Services (WSUS) configuration and optimization script.
     Features:
-        -Deep cleaning search and removal of unnecessary updates and drives by product title and update title.
+        -Deep cleaning search and removal of unnecessary updates and drivers by product title and update title.
         -IIS Configuration validation and optimization.
-        -Disable device driver syncronization and caching.
+        -Disable device driver synchronization and caching.
         -WSUS integrated update and computer cleanup
         -Microsoft best practice WSUS database optimization and re-indexing
         -Creation of daily and weekly optimization scheduled tasks.
@@ -23,7 +23,7 @@ Declines all updates that have been approved and are superseded by other updates
     Searches through most likely categories for unneeded updates and drivers to free up massive amounts of storage and improve database responsiveness. Prompts user to approve removal before deletion.
 
 .PARAMETER DisableDrivers
-    Disable device driver syncronization and caching.
+    Disable device driver synchronization and caching.
 
 .PARAMETER CheckConfig
     Validates current WSUS IIS configuration against recommended settings. Helps prevent frequent WSUS/IIS/SQL service crashes and the "RESET SERVER NODE" error.
@@ -32,13 +32,23 @@ Declines all updates that have been approved and are superseded by other updates
     Runs all of Microsoft's built-in WSUS cleanup processes.
 
 .PARAMETER OptimizeDatabase
-    Runs Microsoft's recommended SQL reindexing script.
+    Runs Microsoft's recommended SQL reindexing script. It also creates two custom indexes in SUSDB if they are
+    missing, deletes synchronization events older than 3 months, deletes "TestProduct" product detectoids, and sets
+    MaxXMLPerRequest to 0 in tbConfigurationC (see the comments above $purgeTestDetectOIDsQuery). The weekly
+    scheduled task runs all of this.
 
 .PARAMETER InstallDailyTask
     Creates a scheduled task to run the OptimizeServer function nightly.
 
 .PARAMETER InstallWeeklyTask
     Creates a scheduled task to run the OptimizeDatabase function weekly.
+
+.PARAMETER SecureScriptFolder
+    Used with -InstallDailyTask, -InstallWeeklyTask or -FirstRun. After the script is copied to C:\Scripts, restricts
+    the folder and the copied script so only SYSTEM and Administrators have access, and stops them inheriting
+    permissions from C:\. Off by default, so existing installations keep their current permissions. Whether or not
+    this switch is used, a warning is shown if anyone else can write to the folder or the script, because the
+    scheduled tasks run as SYSTEM.
 
 .NOTES
   Version:        2.0.0
@@ -79,7 +89,10 @@ param (
     [switch]
     $OptimizeDatabase,
     [switch]
-    $DeclineSupersededUpdates
+    $DeclineSupersededUpdates,
+    [Parameter()]
+    [switch]
+    $SecureScriptFolder
 )
 #----------------------------------------------------------[Declarations]----------------------------------------------------------
 
@@ -214,7 +227,7 @@ GO
 "@
 
 <#
-    Purge sychronization history more than 3 months old
+    Purge synchronization history more than 3 months old
       from https://learn.microsoft.com/en-gb/archive/blogs/sus/clearing-the-synchronization-history-in-the-wsus-console
 #>
 $today = Get-Date
@@ -455,15 +468,8 @@ function Optimize-WsusUpdates {
     https://docs.microsoft.com/en-us/powershell/scripting/developer/help/examples-of-comment-based-help?view=powershell-7
     #>
 
-    Write-Host "Deleting obsolete computers from WSUS database"
-    Invoke-WsusServerCleanup -CleanupObsoleteComputers
-
-    Write-Host "Deleting obsolete updates"
-    Invoke-WsusServerCleanup -CleanupObsoleteUpdates
-
-    Write-Host "Deleting obsolete update revisions"
-    Invoke-WsusServerCleanup -CompressUpdates
-
+    # Decline first, so the updates declined by this run are also cleaned up by this run
+    # (rather than waiting for the next run), with the content files removed last.
     Write-Host "Declining expired updates"
     Invoke-WsusServerCleanup -DeclineExpiredUpdates
 
@@ -472,6 +478,15 @@ function Optimize-WsusUpdates {
 
     Write-Host "Declining additional superseded updates"
     Decline-SupersededUpdates $TRUE
+
+    Write-Host "Deleting obsolete computers from WSUS database"
+    Invoke-WsusServerCleanup -CleanupObsoleteComputers
+
+    Write-Host "Deleting obsolete updates"
+    Invoke-WsusServerCleanup -CleanupObsoleteUpdates
+
+    Write-Host "Deleting obsolete update revisions"
+    Invoke-WsusServerCleanup -CompressUpdates
 
     Write-Host "Deleting unneeded content files"
     Invoke-WsusServerCleanup -CleanupUnneededContentFiles
@@ -526,6 +541,94 @@ function Optimize-WsusDatabase {
     Invoke-Sqlcmd -query $wsusDBMaintenanceSQLQuery -ServerInstance $serverInstance -QueryTimeout 40000 @sqlEncryptParams
 }
 
+function Test-WritableByNonAdmins ($path) {
+    <#
+    .SYNOPSIS
+    Lists accounts, other than SYSTEM and Administrators, that can modify a file or folder.
+
+    .DESCRIPTION
+    The scheduled tasks run as SYSTEM, so anyone who can modify the script they run can run code as SYSTEM.
+    Returns the names of any other accounts with write, delete, change permissions or take ownership rights.
+    Returns nothing if only SYSTEM, Administrators, CREATOR OWNER and TrustedInstaller have such rights.
+
+    .PARAMETER path
+    File or folder path as string
+    #>
+
+    # SYSTEM, BUILTIN\Administrators, CREATOR OWNER, NT SERVICE\TrustedInstaller
+    $safeSids = @(
+        'S-1-5-18',
+        'S-1-5-32-544',
+        'S-1-3-0',
+        'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+    )
+    $writeRights = [System.Security.AccessControl.FileSystemRights]'WriteData, AppendData, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
+
+    $writers = foreach ($rule in (Get-Acl -Path $path).Access) {
+        if ($rule.AccessControlType -ne 'Allow') { continue }
+        if (-not ($rule.FileSystemRights -band $writeRights)) { continue }
+
+        $identity = $rule.IdentityReference
+        if ($identity -is [System.Security.Principal.SecurityIdentifier]) {
+            $sid = $identity.Value
+        } else {
+            try {
+                $sid = $identity.Translate([System.Security.Principal.SecurityIdentifier]).Value
+            } catch {
+                $sid = $identity.Value
+            }
+        }
+
+        if ($sid -notin $safeSids) { $identity.Value }
+    }
+
+    $writers | Select-Object -Unique
+}
+
+function Protect-WsusScriptPath ($path, $isDirectory) {
+    <#
+    .SYNOPSIS
+    Restricts a file or folder to SYSTEM and Administrators.
+
+    .DESCRIPTION
+    Stops the item inheriting permissions, removes all existing permission entries, and grants SYSTEM and the local
+    Administrators group full control. For a folder the permissions are inherited by everything inside it.
+    Only used when -SecureScriptFolder is specified.
+
+    .PARAMETER path
+    File or folder path as string
+
+    .PARAMETER isDirectory
+    True if the path is a folder
+    #>
+
+    if ($isDirectory) {
+        $inheritance = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+    } else {
+        $inheritance = [System.Security.AccessControl.InheritanceFlags]::None
+    }
+    $propagation = [System.Security.AccessControl.PropagationFlags]::None
+
+    $acl = Get-Acl -Path $path
+
+    # Stop inheriting from the parent and discard the inherited entries
+    $acl.SetAccessRuleProtection($true, $false)
+
+    # Discard the remaining explicit entries
+    foreach ($existingRule in @($acl.Access)) {
+        $null = $acl.RemoveAccessRule($existingRule)
+    }
+
+    # SYSTEM and BUILTIN\Administrators, looked up by SID so this works on localized Windows
+    foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
+        $account = ([System.Security.Principal.SecurityIdentifier]$sid).Translate([System.Security.Principal.NTAccount])
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($account, 'FullControl', $inheritance, $propagation, 'Allow')
+        $acl.AddAccessRule($rule)
+    }
+
+    Set-Acl -Path $path -AclObject $acl
+}
+
 function New-WsusMaintenanceTask($interval) {
     <#
     .SYNOPSIS
@@ -571,9 +674,28 @@ function New-WsusMaintenanceTask($interval) {
     $null = New-Item -Path "$scriptPath" -ItemType Directory -Force
     Write-Host "Created Directory: $scriptPath"
 
-    # Copy current script to script
-    Copy-Item -Path $PSCommandPath -Destination $scriptPath -Force
-    Write-Host "Copied Script: $scriptName"
+    # Copy current script to script, unless it is already running from there (copying a file onto itself fails)
+    $copiedScript = Join-Path $scriptPath $scriptName
+    if ($PSCommandPath -ieq $copiedScript) {
+        Write-Host "Script is already in $scriptPath, not copying: $scriptName"
+    } else {
+        Copy-Item -Path $PSCommandPath -Destination $scriptPath -Force
+        Write-Host "Copied Script: $scriptName"
+    }
+
+    # The scheduled task runs as SYSTEM, so anyone who can edit the copied script can run code as SYSTEM.
+    # Permissions are only changed when -SecureScriptFolder is specified, to keep existing setups working.
+    if ($SecureScriptFolder) {
+        Protect-WsusScriptPath $scriptPath $true
+        Protect-WsusScriptPath $copiedScript $false
+        Write-Host "Secured permissions on $scriptPath and $scriptName (SYSTEM and Administrators only)"
+    }
+    foreach ($itemPath in $scriptPath, $copiedScript) {
+        $writers = Test-WritableByNonAdmins $itemPath
+        if ($writers) {
+            Write-Warning "$itemPath can be modified by: $($writers -join ', '). The scheduled task runs as SYSTEM, so anyone who can edit this script can run code as SYSTEM. Restrict write access to SYSTEM and Administrators, or run this script with -SecureScriptFolder."
+        }
+    }
 
     # Create and register the scheduled task
     $task = New-ScheduledTaskAction `
@@ -644,7 +766,7 @@ function Get-WsusIISConfig {
     $clientMaxRequestLength = $clientWebServiceConfig | select-object -ExpandProperty maxRequestLength
     $clientExecutionTimeout = ($clientWebServiceConfig | select-object -ExpandProperty executionTimeout).TotalSeconds
 	
-    $iisFilePath = "$env:programfiles\\Update Services\\WebServices\\ClientWebService\\web.config"
+    $iisFilePath = Get-WsusClientWebConfigPath
 	$clientWebServiceAppSettings = [xml] (Get-content $iisFilePath)
 	
     $maxInstalledPrerequisites = $clientWebServiceAppSettings.SelectSingleNode("//appSettings/add[@key = 'maxInstalledPrerequisites']").value
@@ -667,9 +789,46 @@ function Get-WsusIISConfig {
 function Get-WsusIISLocalizedNamespacePath {
     # Get localized WSUS IIS web site path: https://docs.microsoft.com/fr-fr/security-updates/windowsupdateservices/18127277 - Document is in English but posted in the French docs
     $iisSitePhysicalPath = Get-ItemPropertyValue -Path 'HKLM:\SOFTWARE\Microsoft\Update Services\Server\Setup\' -Name "TargetDir"
-    $iisLocalizedString = Get-Website | Where-Object {$($_.PhysicalPath).StartsWith($iisSitePhysicalPath)} | Select-Object -ExpandProperty Name
+    $iisLocalizedString = Get-Website | Where-Object {$($_.PhysicalPath).StartsWith($iisSitePhysicalPath)} | Select-Object -First 1 -ExpandProperty Name
     $iisLocalizedNamespacePath = "IIS:\Sites\$iisLocalizedString\ClientWebService"
     return $iisLocalizedNamespacePath
+}
+
+function Get-WsusClientWebConfigPath {
+    <#
+    .SYNOPSIS
+    Returns the path of the WSUS ClientWebService web.config file.
+
+    .DESCRIPTION
+    Asks IIS where the web.config file for the ClientWebService application is, so a WSUS installed outside the
+    default Program Files location is handled. Falls back to the default Program Files location if IIS cannot say.
+    #>
+
+    $webConfigPath = $null
+    try {
+        $webConfigPath = Get-WebConfigFile -PSPath $iisPath -ErrorAction Stop | Select-Object -ExpandProperty 'FullName'
+    } catch {
+        $webConfigPath = $null
+    }
+
+    if (-not $webConfigPath) {
+        $webConfigPath = "$env:programfiles\\Update Services\\WebServices\\ClientWebService\\web.config"
+    }
+    return $webConfigPath
+}
+
+function Get-WsusAppPoolName {
+    <#
+    .SYNOPSIS
+    Returns the name of the application pool used by the WSUS ClientWebService.
+
+    .DESCRIPTION
+    Finds the WSUS IIS site from the registry, then returns the application pool of its ClientWebService application.
+    #>
+
+    $iisSiteIndex = Get-ItemPropertyValue "HKLM:\Software\Microsoft\Update Services\Server\Setup" -Name "IISTargetWebSiteIndex"
+    $iisSiteName = Get-IISSite | Where-Object -Property "Id" -Eq $iisSiteIndex | Select-Object -ExpandProperty "Name"
+    Get-WebApplication -site $iisSiteName -Name "ClientWebService" | Select-Object -ExpandProperty "applicationPool"
 }
 
 function Test-WsusIISConfig ($settings, $recommended) {
@@ -691,37 +850,55 @@ function Test-WsusIISConfig ($settings, $recommended) {
 	
 	# Delay IIS configuration commits until we're done updating all necessary settings
     Start-IISCommitDelay
+    try {
 	
-    foreach ($key in $recommended.Keys) {
-        $current = $settings[$key]
+        foreach ($key in $recommended.Keys) {
+            $current = $settings[$key]
 
-        # A null value means the setting is not present yet (e.g. no appSettings entry in web.config)
-        $isMissing = $null -eq $current
-        $currentText = if ($isMissing) { '(not set)' } else { $current }
+            # A null value means the setting is not present yet (e.g. no appSettings entry in web.config)
+            $isMissing = $null -eq $current
+            $currentText = if ($isMissing) { '(not set)' } else { $current }
 
-		# If the current configuration setting doesn't match the recommended value, prompt the user to update
-        # This could be better designed to match minimum requirements instead of specific values, but it isn't.
-        If ($recommended[$key] -ne $current) {
-            Write-Host "$key`n`tCurrent:`t$currentText`n`tRecommended:`t$($recommended[$key])" -BackgroundColor Black -ForegroundColor Red
+    		# If the current configuration setting doesn't match the recommended value, prompt the user to update
+            # This could be better designed to match minimum requirements instead of specific values, but it isn't.
+            If ($recommended[$key] -ne $current) {
+                Write-Host "$key`n`tCurrent:`t$currentText`n`tRecommended:`t$($recommended[$key])" -BackgroundColor Black -ForegroundColor Red
  
-            $prompt = if ($isMissing) { "$key is not set. Add it with the recommended value?" } else { "Update $key to recommended value?" }
-            if (Confirm-Prompt $prompt) {
-				Update-WsusIISConfig $key $recommended[$key]
-				$updated = $true
+                $prompt = if ($isMissing) { "$key is not set. Add it with the recommended value?" } else { "Update $key to recommended value?" }
+                if (Confirm-Prompt $prompt) {
+    				Update-WsusIISConfig $key $recommended[$key]
+    				$updated = $true
+                }
+            }
+            else {
+                Write-Host "$key`n`tCurrent:`t$currentText`n`tRecommended:`t$($recommended[$key])" -BackgroundColor Black -ForegroundColor Green
             }
         }
-        else {
-            Write-Host "$key`n`tCurrent:`t$currentText`n`tRecommended:`t$($recommended[$key])" -BackgroundColor Black -ForegroundColor Green
+
+    }
+    finally {
+        # Allow IIS config commits again, even if updating a setting failed
+        try {
+            Stop-IISCommitDelay
+        }
+        finally {
+            # Put web.config's owner, permissions and read only flag back as they were before this run
+            Restore-WebConfigAcl
         }
     }
-
-    # Allow IIS config commits again
-    Stop-IISCommitDelay
 	
-	# If config updated, restart IIS
-	If ($updated) {
-		Start-Process -FilePath C:\Windows\System32\iisreset.exe -ArgumentList /RESTART -NoNewWindow -Wait
-	}
+    # If config updated, restart the WSUS application pool. This avoids restarting all of IIS, which would also
+    # interrupt any other sites on this server. If the pool cannot be restarted, restart IIS as before.
+    If ($updated) {
+        try {
+            $wsusAppPool = Get-WsusAppPoolName
+            Write-Host "Restarting the WSUS application pool: $wsusAppPool"
+            Restart-WebAppPool -Name $wsusAppPool -ErrorAction Stop
+        } catch {
+            Write-Warning "Could not restart the WSUS application pool ($($_.Exception.Message)); restarting IIS instead."
+            Start-Process -FilePath C:\Windows\System32\iisreset.exe -ArgumentList /RESTART -NoNewWindow -Wait
+        }
+    }
 }
 
 function Update-WsusIISConfig ($settingKey, $recommendedValue) {
@@ -831,7 +1008,7 @@ function Update-WsusIISConfigFile ($settingKey, $recommendedValue) {
     Recommended value for WSUS IIS configuration setting.
     #>
     $dt = get-date -format "yyyyMMddHHmmss"
-    $iisFilePath = "$env:programfiles\\Update Services\\WebServices\\ClientWebService\\web.config"
+    $iisFilePath = Get-WsusClientWebConfigPath
 
     # Read the raw bytes and work out the file's encoding from its BOM (UTF-8 without BOM if there is none),
     # so the file can be written back in the same encoding without mangling any non-ASCII characters.
@@ -868,6 +1045,14 @@ function Update-WsusIISConfigFile ($settingKey, $recommendedValue) {
         return
     }
 
+    # Make sure the edited text is still well-formed XML before touching the file
+    try {
+        $null = [xml]$webConfigNew
+    } catch {
+        Write-Warning "The edited web.config would not be valid XML ($($_.Exception.Message)); $iisFilePath left unchanged."
+        return
+    }
+
     # Keep an exact byte-for-byte backup of the original file
     $webConfigBackup = "$iisFilePath.$dt"
     Copy-Item -Path $iisFilePath -Destination $webConfigBackup
@@ -875,9 +1060,25 @@ function Update-WsusIISConfigFile ($settingKey, $recommendedValue) {
     [System.IO.File]::WriteAllText($iisFilePath, $webConfigNew, $encoding)
 }
 
+function Get-WsusAdminServer {
+    <#
+    .SYNOPSIS
+    Connects to the local WSUS server using the WSUS administration API.
+
+    .DESCRIPTION
+    Loads the WSUS administration assembly and returns the update server object. Replaces the deprecated
+    [reflection.assembly]::LoadWithPartialName call.
+
+    .LINK
+    https://docs.microsoft.com/en-us/previous-versions/windows/desktop/aa350127(v=vs.85)
+    #>
+
+    Add-Type -AssemblyName "Microsoft.UpdateServices.Administration"
+    return [Microsoft.UpdateServices.Administration.AdminProxy]::GetUpdateServer()
+}
+
 function Remove-Updates ($searchStrings, $updateProp, $force=$false) {
-    [reflection.assembly]::LoadWithPartialName("Microsoft.UpdateServices.Administration") | Out-Null
-    $wsusServer = [Microsoft.UpdateServices.Administration.AdminProxy]::GetUpdateServer();
+    $wsusServer = Get-WsusAdminServer
     $scope = New-Object Microsoft.UpdateServices.Administration.UpdateScope
     $updates = $wsusServer.GetUpdates($scope)
     $declinedCount = 0
@@ -992,10 +1193,10 @@ function Invoke-DeepClean ($titles, $productTitles) {
 function Disable-WsusDriverSync {
     <#
     .SYNOPSIS
-    Disable WSUS device driver syncronization and caching.
+    Disable WSUS device driver synchronization and caching.
 
     .DESCRIPTION
-    Disable WSUS device driver syncronization and caching. Automatic driver sychronization is one of the primary causes of WSUS slowness, crashing, and wasted storage space.
+    Disable WSUS device driver synchronization and caching. Automatic driver synchronization is one of the primary causes of WSUS slowness, crashing, and wasted storage space.
 
     .LINK
     https://docs.microsoft.com/en-us/powershell/module/updateservices/set-wsusclassification?view=win10-ps
@@ -1013,13 +1214,27 @@ function Unblock-WebConfigAcl {
 
     .DESCRIPTION
     Grants BUILTIN\Administrators ownership and read write access to ClientWebService web.config. Also removes Read Only flag.
+    The original owner, permissions and read only flag are saved the first time this is called, and put back by
+    Restore-WebConfigAcl. Calling it again before then does nothing.
 
     .LINK
     https://devblogs.microsoft.com/scripting/use-powershell-to-translate-a-users-sid-to-an-active-directory-account-name/
     https://docs.microsoft.com/en-us/dotnet/api/system.security.principal.securityidentifier.-ctor?view=windowsdesktop-5.0#System_Security_Principal_SecurityIdentifier__ctor_System_String_
     #>
 
+    # Already unblocked earlier in this run. The original state saved then is kept for Restore-WebConfigAcl.
+    if ($script:webConfigOriginalState) { return }
+
     $wsusWebConfigPath = Get-WebConfigFile -PSPath $iisPath | Select-Object -ExpandProperty 'FullName'
+
+    # Remember the owner, permissions and read only flag before changing them, so Restore-WebConfigAcl can put them back
+    $originalAcl = Get-Acl -Path $wsusWebConfigPath
+    $script:webConfigOriginalState = @{
+        Path       = $wsusWebConfigPath
+        Owner      = $originalAcl.Owner
+        Dacl       = $originalAcl.GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::Access)
+        IsReadOnly = (Get-ItemProperty -Path $wsusWebConfigPath).IsReadOnly
+    }
 
     # Get localized BUILTIN\Administrators group
     $builtinAdminGroup = ([System.Security.Principal.SecurityIdentifier]'S-1-5-32-544').Translate([System.Security.Principal.NTAccount]).Value
@@ -1027,6 +1242,56 @@ function Unblock-WebConfigAcl {
     Set-FileAclOwner $wsusWebConfigPath $builtinAdminGroup
     Set-FileAclPermissions $wsusWebConfigPath $builtinAdminGroup 'FullControl' 'None' 'None' 'Allow'
     Set-ItemProperty -Path $wsusWebConfigPath -Name IsReadOnly -Value $false
+}
+
+function Restore-WebConfigAcl {
+    <#
+    .SYNOPSIS
+    Puts back the ClientWebService web.config owner, permissions and read only flag.
+
+    .DESCRIPTION
+    Unblock-WebConfigAcl changes the owner, permissions and read only flag of web.config so it can be edited, after
+    saving the original values. This puts them back. It does nothing if Unblock-WebConfigAcl was not used. If a step
+    fails, a warning is shown and the remaining steps are still attempted.
+    #>
+
+    $state = $script:webConfigOriginalState
+    if (-not $state) { return }
+    $script:webConfigOriginalState = $null
+
+    $restoredAll = $true
+
+    # Restored in this order because the permissions step may remove the access the other steps need
+    try {
+        Set-ItemProperty -Path $state.Path -Name IsReadOnly -Value $state.IsReadOnly -ErrorAction Stop
+    } catch {
+        $restoredAll = $false
+        Write-Warning "Could not restore the read only flag on $($state.Path): $($_.Exception.Message)"
+    }
+
+    try {
+        $acl = Get-Acl -Path $state.Path -ErrorAction Stop
+        if ($acl.Owner -ne $state.Owner) {
+            $acl.SetOwner((New-Object -TypeName System.Security.Principal.NTAccount -ArgumentList $state.Owner))
+            Set-Acl -Path $state.Path -AclObject $acl -ErrorAction Stop
+        }
+    } catch {
+        $restoredAll = $false
+        Write-Warning "Could not restore the original owner ($($state.Owner)) of $($state.Path): $($_.Exception.Message)"
+    }
+
+    try {
+        $acl = Get-Acl -Path $state.Path -ErrorAction Stop
+        $acl.SetSecurityDescriptorSddlForm($state.Dacl, [System.Security.AccessControl.AccessControlSections]::Access)
+        Set-Acl -Path $state.Path -AclObject $acl -ErrorAction Stop
+    } catch {
+        $restoredAll = $false
+        Write-Warning "Could not restore the original permissions on $($state.Path): $($_.Exception.Message)"
+    }
+
+    if ($restoredAll) {
+        Write-Host "Restored the original owner, permissions and read only flag of $($state.Path)"
+    }
 }
 
 function Set-FileAclOwner ($file, $owner) {
@@ -1110,8 +1375,7 @@ function Decline-SupersededUpdates ($verbose){
     UpdateCollection - https://docs.microsoft.com/en-us/previous-versions/windows/desktop/ms752803(v=vs.85)
     #>
     $declineCount = 0
-    [reflection.assembly]::LoadWithPartialName("Microsoft.UpdateServices.Administration") | Out-Null
-    $wsusServer = [Microsoft.UpdateServices.Administration.AdminProxy]::GetUpdateServer();
+    $wsusServer = Get-WsusAdminServer
     $scope = New-Object Microsoft.UpdateServices.Administration.UpdateScope
 
     $scope.ApprovedStates = "LatestRevisionApproved"
@@ -1132,13 +1396,16 @@ function Decline-SupersededUpdates ($verbose){
     }
 
     if($verbose) {
-        Write-Host "Osbolete Updates Declined: $declineCount"
+        Write-Host "Obsolete Updates Declined: $declineCount"
     } else {
         return $declineCount
     }
 }
 #-----------------------------------------------------------[Execution]------------------------------------------------------------
-$iisPath = Get-WsusIISLocalizedNamespacePath
+# The IIS path is only needed by the IIS configuration checks
+if ($FirstRun -or $CheckConfig) {
+    $iisPath = Get-WsusIISLocalizedNamespacePath
+}
 
 # Check commandline parameters.
 switch($true) {
@@ -1172,7 +1439,7 @@ switch($true) {
         Disable-WsusDriverSync
     }
     ($DeclineSupersededUpdates) {
-        Decline-SupersededUpdates
+        Decline-SupersededUpdates $true
     }
     ($DeepClean) {
         Invoke-DeepClean $unneededUpdatesbyTitle $unneededUpdatesbyProductTitles
