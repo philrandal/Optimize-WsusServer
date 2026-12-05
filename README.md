@@ -97,7 +97,7 @@ Distributed under the MIT License. See `LICENSE` for more information.
 <!-- CONTACT -->
 ## Contact
 
-Project Link: [https://github.com/awarre/Optimize-WsusServer](https://github.com/philrandal/Optimize-WsusServer)
+Project Link: [https://github.com/philrandal/Optimize-WsusServer](https://github.com/philrandal/Optimize-WsusServer)
 
 <!-- REFERENCES -->
 ## References
