@@ -68,7 +68,7 @@ Declines all updates that have been approved and are superseded by other updates
     Asks for confirmation before each change (each update declined, each database step, and so on).
 
 .NOTES
-  Version:        2.0.0
+  Version:        2.1.0
   Author:         Austin Warren, Phil Randal
   Creation Date:  2020/07/31
 
