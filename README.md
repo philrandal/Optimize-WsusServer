@@ -1,11 +1,11 @@
-![GitHub](https://img.shields.io/github/license/awarre/Optimize-WsusServer?style=flat-square) ![GitHub release (latest by date including pre-releases)](https://img.shields.io/github/v/release/awarre/Optimize-WsusServer?include_prereleases&style=flat-square)
+![GitHub](https://img.shields.io/github/license/philrandal/Optimize-WsusServer?style=flat-square) ![GitHub release (latest by date including pre-releases)](https://img.shields.io/github/v/release/philrandal/Optimize-WsusServer?include_prereleases&style=flat-square)
 # Optimize-WsusServer.PS1
 
 <!-- ABOUT THE PROJECT -->
 ### About The Project
 Comprehensive Windows Server Update Services (WSUS) cleanup, optimization, maintenance, and configuration PowerShell script.
 
-Free and open source: [MIT License](https://github.com/awarre/Optimize-WsusServer/blob/master/LICENSE)
+Free and open source: [MIT License](https://github.com/philrandal/Optimize-WsusServer/blob/master/LICENSE)
 
 **Features**
 * Deep cleaning search and removal of unnecessary updates by product title and update title.
@@ -15,6 +15,7 @@ Free and open source: [MIT License](https://github.com/awarre/Optimize-WsusServe
 * WSUS integrated update and computer cleanup.
 * Microsoft best practice WSUS database optimization and re-indexing.
 * Creation of daily and weekly optimization scheduled tasks.
+* Preview of changes with `-WhatIf`, and a log file for each run, so unattended scheduled task runs can be reviewed.
 
 <!-- TABLE OF CONTENTS -->
 ## Table of Contents
@@ -22,6 +23,7 @@ Free and open source: [MIT License](https://github.com/awarre/Optimize-WsusServe
   * [Prerequisites](#prerequisites)
   * [Installation](#installation)
 * [Usage](#usage)
+  * [Logging](#logging)
 * [License](#license)
 * [Contact](#contact)
 * [References](#references)
@@ -30,11 +32,11 @@ Free and open source: [MIT License](https://github.com/awarre/Optimize-WsusServe
 ## Getting Started
 
 ### Prerequisites
-* PowerShell
 * Windows Server Update Services (WSUS)
 * [SqlServer Official PowerShell module](https://docs.microsoft.com/en-us/sql/powershell/download-sql-server-ps-module?view=sql-server-ver15)
-* PowerShell 6 - [Microsoft has not ported the WSUS module to PowerShell 7](https://github.com/PowerShell/PowerShellModuleCoverage/issues/11)
+* Windows PowerShell 5.1, the version that ships with Windows Server. PowerShell 7 is not recommended, because [Microsoft has not ported the WSUS module to it](https://github.com/PowerShell/PowerShellModuleCoverage/issues/11).
 * [IIS Administration PowerShell module](https://blogs.iis.net/iisteam/introducing-iisadministration-in-the-powershell-gallery) - Needed for Server 2012 R2
+* Run from an elevated (administrator) PowerShell session
 
 ### Installation
 1. Download [Optimize-WsusServer.ps1](https://github.com/philrandal/Optimize-WsusServer/blob/master/Optimize-WsusServer.ps1)
@@ -68,17 +70,23 @@ Declines approved updates that are superseded by another approved update. Update
 ```powershell
 Optimize-WsusServer.ps1 -CheckConfig
 ```
-Validates current WSUS IIS configuration against recommended settings, prompting before changing anything. Settings that are missing from the ClientWebService `web.config` (`maxInstalledPrerequisites` and `maxCachedUpdates`) are added, and the original file is backed up first. Helps prevent frequent WSUS/IIS/SQL service crashes and the "RESET SERVER NODE" error.
+Validates current WSUS IIS configuration against recommended settings, prompting before changing anything. `QueueLength`, `ClientMaxRequestLength`, `ClientExecutionTimeout`, `maxInstalledPrerequisites` and `maxCachedUpdates` are minimums, so a higher value is left alone; the other settings must match exactly. Settings that are missing from the ClientWebService `web.config` (`maxInstalledPrerequisites` and `maxCachedUpdates`) are added, and the original file is backed up first. The owner, permissions and read-only flag of `web.config` are put back afterwards. If anything was changed, only the WSUS application pool is restarted (IIS is restarted with `iisreset` only if that fails). Helps prevent frequent WSUS/IIS/SQL service crashes and the "RESET SERVER NODE" error.
 
 ```powershell
 Optimize-WsusServer.ps1 -OptimizeServer
 ```
-Runs all of Microsoft's built-in WSUS cleanup processes.
+Runs all of Microsoft's built-in WSUS cleanup processes. Updates are declined first (expired, superseded, and additional superseded updates), so updates declined by a run are cleaned up in the same run. Then obsolete computers, obsolete updates and old update revisions are deleted, and unneeded content files are removed last.
 
 ```powershell
 Optimize-WsusServer.ps1 -OptimizeDatabase
 ```
-Runs Microsoft's recommended SQL reindexing script.
+Runs Microsoft's recommended SQL reindexing script. It also:
+* creates two custom indexes in SUSDB if they are missing,
+* deletes synchronization events older than 3 months,
+* deletes "TestProduct" product detectoids, and
+* sets `MaxXMLPerRequest` to 0 in `tbConfigurationC`.
+
+A step that fails is reported and the later steps still run, but the script then exits with an error.
 
 ```powershell
 Optimize-WsusServer.ps1 -InstallDailyTask
@@ -89,6 +97,19 @@ Creates a scheduled task to run the OptimizeServer function nightly at 11pm. The
 Optimize-WsusServer.ps1 -InstallWeeklyTask
 ```
 Creates a scheduled task to run the OptimizeDatabase function weekly, on Sundays at 2am. The script is copied to `C:\Scripts` and the task runs as SYSTEM.
+
+```powershell
+Optimize-WsusServer.ps1 -InstallDailyTask -SecureScriptFolder
+```
+The scheduled tasks run as SYSTEM, so anyone who can edit the copied script can run code as SYSTEM. A warning is shown if anyone other than SYSTEM and Administrators can write to `C:\Scripts` or the copied script. With `-SecureScriptFolder` (used with `-InstallDailyTask`, `-InstallWeeklyTask` or `-FirstRun`), the folder and script are restricted to SYSTEM and Administrators, and stop inheriting permissions from `C:\`. This is off by default, so existing installations keep their current permissions.
+
+```powershell
+Optimize-WsusServer.ps1 -OptimizeServer -WhatIf
+```
+`-WhatIf` shows what would be changed (updates that would be declined, database steps that would run, IIS settings that would be updated, tasks that would be created) without changing anything. Prompts are skipped, and no log is written. `-Confirm` asks before each change. The `-OptimizeServer` cleanup steps rely on `Invoke-WsusServerCleanup` honouring `-WhatIf`.
+
+### Logging
+Each run writes a transcript to `C:\Scripts\Logs`, and logs older than 30 days are deleted. Use `-LogPath <folder>` to log somewhere else, or `-NoLog` to turn logging off. If the script fails, it exits with code 1, which shows as a failed result in Task Scheduler.
 
 <!-- LICENSE -->
 ## License
