@@ -50,6 +50,23 @@ Declines all updates that have been approved and are superseded by other updates
     this switch is used, a warning is shown if anyone else can write to the folder or the script, because the
     scheduled tasks run as SYSTEM.
 
+.PARAMETER LogPath
+    Folder where a transcript log of each run is written, so unattended scheduled task runs can be reviewed.
+    Defaults to C:\Scripts\Logs. Logs older than 30 days are deleted. If the script fails, it exits with code 1,
+    which shows as a failed result in Task Scheduler.
+
+.PARAMETER NoLog
+    Do not write a log file.
+
+.PARAMETER WhatIf
+    Shows what would be changed without changing anything: updates that would be declined, database steps that would
+    run, IIS settings that would be updated, scheduled tasks that would be created and so on. The Microsoft cleanup
+    steps in -OptimizeServer are also run in WhatIf mode, which relies on Invoke-WsusServerCleanup honouring -WhatIf.
+    Prompts are skipped in WhatIf mode, since nothing is changed. No log file is written.
+
+.PARAMETER Confirm
+    Asks for confirmation before each change (each update declined, each database step, and so on).
+
 .NOTES
   Version:        2.0.0
   Author:         Austin Warren, Phil Randal
@@ -59,10 +76,11 @@ Declines all updates that have been approved and are superseded by other updates
   Optimize-WsusServer.ps1 -FirstRun
   Optimize-WsusServer.ps1 -DeepClean
   Optimize-WsusServer.ps1 -InstallDailyTask -CheckConfig -OptimizeServer
+  Optimize-WsusServer.ps1 -OptimizeServer -WhatIf
 #>
 
 
-[CmdletBinding()]
+[CmdletBinding(SupportsShouldProcess)]
 param (
     [Parameter()]
     [switch]
@@ -92,7 +110,13 @@ param (
     $DeclineSupersededUpdates,
     [Parameter()]
     [switch]
-    $SecureScriptFolder
+    $SecureScriptFolder,
+    [Parameter()]
+    [string]
+    $LogPath = 'C:\Scripts\Logs',
+    [Parameter()]
+    [switch]
+    $NoLog
 )
 #----------------------------------------------------------[Declarations]----------------------------------------------------------
 
@@ -109,6 +133,18 @@ $recommendedIISSettings = @{
     MaxInstalledPrerequisites = 800
 	MaxCachedUpdates          = 44000
 }
+
+# Settings that only need to be at or above the recommended value. A higher value is left alone.
+$minimumValueSettings = @(
+    'QueueLength'
+    'ClientMaxRequestLength'
+    'ClientExecutionTimeout'
+    'MaxInstalledPrerequisites'
+    'MaxCachedUpdates'
+)
+
+# Log files older than this many days are deleted
+$LogRetentionDays = 30
 
 <#
 DeepClean
@@ -456,6 +492,27 @@ function Confirm-Prompt ($prompt) {
     }
 }
 
+function Test-WsusShouldProcess {
+    <#
+    .SYNOPSIS
+    Asks whether a change should be made, honouring -WhatIf and -Confirm.
+
+    .DESCRIPTION
+    Returns $true if the change should be made. With -WhatIf it writes a "What if" message and returns $false.
+    With -Confirm it prompts. -WhatIf and -Confirm are inherited from the script's own parameters.
+
+    .PARAMETER Target
+    What is being changed
+
+    .PARAMETER Action
+    What is being done to it
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param ($Target, $Action)
+
+    return $PSCmdlet.ShouldProcess($Target, $Action)
+}
+
 function Optimize-WsusUpdates {
     <#
     .SYNOPSIS
@@ -492,6 +549,26 @@ function Optimize-WsusUpdates {
     Invoke-WsusServerCleanup -CleanupUnneededContentFiles
 }
 
+function Invoke-WsusSqlStep ($description, $query, $serverInstance, $timeout, $sqlParams) {
+    <#
+    .SYNOPSIS
+    Runs one T-SQL step against the WSUS database.
+
+    .DESCRIPTION
+    Writes the step description, runs the query and returns $true if it succeeded. On failure the error is written
+    and $false is returned, so the caller can decide what to do.
+    #>
+    Write-Host $description
+    if (-not (Test-WsusShouldProcess 'SUSDB' 'Run database step')) { return $true }
+    try {
+        Invoke-Sqlcmd -Query $query -ServerInstance $serverInstance -QueryTimeout $timeout -ErrorAction Stop @sqlParams | Out-Host
+        return $true
+    } catch {
+        Write-Error "SUSDB step failed ($description): $($_.Exception.Message)"
+        return $false
+    }
+}
+
 function Optimize-WsusDatabase {
     <#
     .SYNOPSIS
@@ -508,7 +585,14 @@ function Optimize-WsusDatabase {
     #>
 
     # Check registry for WSUS database install type (SQL or WID)
-    $wsusSqlServerName = (get-itemproperty "HKLM:\Software\Microsoft\Update Services\Server\Setup" -Name "SqlServername").SqlServername
+    try {
+        $wsusSqlServerName = (Get-ItemProperty "HKLM:\Software\Microsoft\Update Services\Server\Setup" -Name "SqlServername" -ErrorAction Stop).SqlServername
+    } catch {
+        throw "Could not read the WSUS database server name from the registry. Is WSUS installed on this server? ($($_.Exception.Message))"
+    }
+    if ([string]::IsNullOrWhiteSpace($wsusSqlServerName)) {
+        throw "The WSUS database server name in the registry is empty, so the WSUS database cannot be located."
+    }
 
     # Set the named pipe to use based on WSUS db type
     switch -Regex ($wsusSqlServerName) {
@@ -528,17 +612,26 @@ function Optimize-WsusDatabase {
         $sqlEncryptParams.Encrypt = 'Optional'
     }
 
-    Write-Host "Creating custom indexes in WSUS index if they don't already exist. This will speed up future database optimizations."
-    #Create custom indexes in the database if they don't already exist
-    Invoke-Sqlcmd -query $createCustomIndexesSQLQuery -ServerInstance $serverInstance -QueryTimeout 120 @sqlEncryptParams
-    Write-Host "Purging old synchronization events."
-    Invoke-Sqlcmd -query $purgeOldSyncsQuery -ServerInstance $serverInstance -QueryTimeout 40000 @sqlEncryptParams
-	Write-Host "Running WSUS SQL database test DetectOID purge script. This can take an extremely long time on the first run."
-    #Run the WSUS SQL database maintenance script
-    Invoke-Sqlcmd -query $purgeTestDetectOIDsQuery -ServerInstance $serverInstance -QueryTimeout 40000 @sqlEncryptParams	
-    Write-Host "Running WSUS SQL database maintenance script. This can take an extremely long time on the first run."
-    #Run the WSUS SQL database maintenance script
-    Invoke-Sqlcmd -query $wsusDBMaintenanceSQLQuery -ServerInstance $serverInstance -QueryTimeout 40000 @sqlEncryptParams
+    $steps = @(
+        @{ Description = "Creating custom indexes in WSUS index if they don't already exist. This will speed up future database optimizations."; Query = $createCustomIndexesSQLQuery; Timeout = 120 },
+        @{ Description = "Purging old synchronization events."; Query = $purgeOldSyncsQuery; Timeout = 40000 },
+        @{ Description = "Running WSUS SQL database test DetectOID purge script. This can take an extremely long time on the first run."; Query = $purgeTestDetectOIDsQuery; Timeout = 40000 },
+        @{ Description = "Running WSUS SQL database maintenance script. This can take an extremely long time on the first run."; Query = $wsusDBMaintenanceSQLQuery; Timeout = 40000 }
+    )
+
+    # A failed step is reported but does not stop the later steps, so e.g. the re-index still runs if a purge times out.
+    # The function throws at the end so the failure is not mistaken for success.
+    $failedSteps = @()
+    foreach ($step in $steps) {
+        if (-not (Invoke-WsusSqlStep $step.Description $step.Query $serverInstance $step.Timeout $sqlEncryptParams)) {
+            $failedSteps += $step.Description
+        }
+    }
+
+    if ($failedSteps.Count -gt 0) {
+        throw "WSUS database optimization finished with $($failedSteps.Count) failed step(s):`n - $($failedSteps -join "`n - ")"
+    }
+    Write-Host "WSUS database optimization completed."
 }
 
 function Test-WritableByNonAdmins ($path) {
@@ -646,6 +739,8 @@ function New-WsusMaintenanceTask($interval) {
 
     $taskName = "Optimize WSUS Server ($interval)"
     $scriptPath = 'C:\Scripts'
+
+    if (-not (Test-WsusShouldProcess $taskName "Copy the script to $scriptPath and register the scheduled task")) { return }
 
     # Delete scheduled task with the same name if it already exists
     If (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) {
@@ -859,19 +954,32 @@ function Test-WsusIISConfig ($settings, $recommended) {
             $isMissing = $null -eq $current
             $currentText = if ($isMissing) { '(not set)' } else { $current }
 
-    		# If the current configuration setting doesn't match the recommended value, prompt the user to update
-            # This could be better designed to match minimum requirements instead of specific values, but it isn't.
-            If ($recommended[$key] -ne $current) {
-                Write-Host "$key`n`tCurrent:`t$currentText`n`tRecommended:`t$($recommended[$key])" -BackgroundColor Black -ForegroundColor Red
- 
+            # Settings in $minimumValueSettings are minimums: a value at or above the recommendation is fine, so a
+            # deliberately higher setting is not "corrected" downwards. All other settings must match exactly.
+            $isMinimum = $minimumValueSettings -contains $key
+            if ($isMissing) {
+                $needsUpdate = $true
+            }
+            elseif ($isMinimum) {
+                try { $needsUpdate = ([int64]$current -lt [int64]$recommended[$key]) } catch { $needsUpdate = $true }
+            }
+            else {
+                $needsUpdate = ($recommended[$key] -ne $current)
+            }
+            $recommendedText = if ($isMinimum) { "$($recommended[$key]) (or higher)" } else { $recommended[$key] }
+
+            If ($needsUpdate) {
+                Write-Host "$key`n`tCurrent:`t$currentText`n`tRecommended:`t$recommendedText" -BackgroundColor Black -ForegroundColor Red
+
                 $prompt = if ($isMissing) { "$key is not set. Add it with the recommended value?" } else { "Update $key to recommended value?" }
-                if (Confirm-Prompt $prompt) {
-    				Update-WsusIISConfig $key $recommended[$key]
-    				$updated = $true
+                # With -WhatIf nothing is changed, so skip the prompt and just report what would change
+                if (($WhatIfPreference -or (Confirm-Prompt $prompt)) -and (Test-WsusShouldProcess $key "Set to $($recommended[$key])")) {
+                    Update-WsusIISConfig $key $recommended[$key]
+                    $updated = $true
                 }
             }
             else {
-                Write-Host "$key`n`tCurrent:`t$currentText`n`tRecommended:`t$($recommended[$key])" -BackgroundColor Black -ForegroundColor Green
+                Write-Host "$key`n`tCurrent:`t$currentText`n`tRecommended:`t$recommendedText" -BackgroundColor Black -ForegroundColor Green
             }
         }
 
@@ -1080,54 +1188,61 @@ function Get-WsusAdminServer {
 function Remove-Updates ($searchStrings, $updateProp, $force=$false) {
     $wsusServer = Get-WsusAdminServer
     $scope = New-Object Microsoft.UpdateServices.Administration.UpdateScope
+    # The update list is fetched once and reused for every search string and for declining the confirmed updates
     $updates = $wsusServer.GetUpdates($scope)
     $declinedCount = 0
-    $searchCount = 0
-    $userMsg = 'Found'
-    $color = 'Yellow'
-
-    if ($force) {
-        $userMsg = 'Declined'
-        $color = 'DarkGreen'
-    }
+    # Updates already declined by this call, so one that matches several search strings (e.g. "Windows 8.1" and
+    # "Windows 8") is only declined and counted once
+    $handledIds = New-Object 'System.Collections.Generic.HashSet[guid]'
 
     Write-Host "Update Property: $updateProp"
 
     foreach ($searchString in $searchStrings)
     {
-        $confirm = $false
         Write-Host " - Update Search: $searchString"
-        $searchCount = 0
-        foreach ($update in $updates){
-            if ($update.$($updateProp) -match [regex]::Escape($searchString)){
-                if($update.IsApproved){
+        $matched = New-Object 'System.Collections.Generic.List[object]'
 
-                    if ($force){
-                        $update.Decline()
-                    }
-                    $searchCount = $searchCount + 1
-                    Write-Host "   [*]$($userMsg): $($update.Title), $($update.ProductTitles) ($searchString)" -ForegroundColor $color
+        foreach ($update in $updates){
+            if (($update.$($updateProp) -match [regex]::Escape($searchString)) -and $update.IsApproved -and (-not $handledIds.Contains($update.Id.UpdateId))) {
+                $matched.Add($update)
+                if (-not $force) {
+                    Write-Host "   [*]Found: $($update.Title), $($update.ProductTitles) ($searchString)" -ForegroundColor Yellow
                 }
             }
         }
 
-        if ($searchCount -gt 0) {
-            Write-Host "$searchCount `"$searchString`" Updates $userMsg!" -ForegroundColor "Blue" -BackgroundColor White
-        } else {
-            Write-Host "      $searchCount `"$searchString`" Updates $userMsg" -ForegroundColor "White"
-        }
-
-        #Prompt user to confirm declining updates. Do no prompt if force flag is enable to prevent loop
-        if ((-not $force) -and ($searchCount -ne 0)){
-            $confirm = Confirm-Prompt "Are you sure you want to decline all ($searchCount) listed ($searchString) updates?"
-
-            if ($confirm) {
-                Remove-Updates @($searchString) $updateProp $true | out-null
+        $decline = $force
+        if ($matched.Count -gt 0) {
+            if (-not $force) {
+                Write-Host "$($matched.Count) `"$searchString`" Updates Found!" -ForegroundColor "Blue" -BackgroundColor White
+                # Prompt user to confirm declining updates
+                # With -WhatIf nothing is changed, so skip the prompt and just report what would be declined
+                $decline = $WhatIfPreference -or (Confirm-Prompt "Are you sure you want to decline all ($($matched.Count)) listed ($searchString) updates?")
             }
+        } else {
+            Write-Host "      0 `"$searchString`" Updates Found" -ForegroundColor "White"
         }
 
-        if (($confirm) -or $force){
-            $declinedCount = ($declinedCount + $searchCount)
+        if ($decline) {
+            $searchDeclined = 0
+            foreach ($update in $matched) {
+                try {
+                    $doDecline = Test-WsusShouldProcess $update.Title 'Decline update'
+                    if ($doDecline) { $update.Decline() }
+                    if ($doDecline -or $WhatIfPreference) {
+                        $null = $handledIds.Add($update.Id.UpdateId)
+                        $searchDeclined++
+                        $declineVerb = if ($doDecline) { 'Declined' } else { 'Would decline' }
+                        Write-Host "   [*]${declineVerb}: $($update.Title), $($update.ProductTitles) ($searchString)" -ForegroundColor DarkGreen
+                    }
+                } catch {
+                    Write-Warning "Could not decline '$($update.Title)': $($_.Exception.Message)"
+                }
+            }
+            if ($searchDeclined -gt 0) {
+                Write-Host "$searchDeclined `"$searchString`" Updates $(if ($WhatIfPreference) { 'would be declined' } else { 'Declined!' })" -ForegroundColor "Blue" -BackgroundColor White
+            }
+            $declinedCount += $searchDeclined
         }
     }
 
@@ -1201,6 +1316,8 @@ function Disable-WsusDriverSync {
     .LINK
     https://docs.microsoft.com/en-us/powershell/module/updateservices/set-wsusclassification?view=win10-ps
     #>
+
+    if (-not (Test-WsusShouldProcess 'WSUS driver classifications' 'Disable synchronization')) { return }
 
     Get-WsusClassification | Where-Object -FilterScript {$_.Classification.Title -Eq "Drivers"} | Set-WsusClassification -Disable
     Get-WsusClassification | Where-Object -FilterScript {$_.Classification.Title -Eq "Driver Sets"} | Set-WsusClassification -Disable
@@ -1387,8 +1504,12 @@ function Decline-SupersededUpdates ($verbose){
             foreach ($super in $updatesThatSupersede)
             {
                 if ($super.IsApproved){
-                    $update.Decline()
-                    $declineCount++
+                    if (Test-WsusShouldProcess $update.Title 'Decline superseded update') {
+                        $update.Decline()
+                        $declineCount++
+                    } elseif ($WhatIfPreference) {
+                        $declineCount++
+                    }
                     break
                 }
             }
@@ -1396,68 +1517,117 @@ function Decline-SupersededUpdates ($verbose){
     }
 
     if($verbose) {
-        Write-Host "Obsolete Updates Declined: $declineCount"
+        if ($WhatIfPreference) {
+            Write-Host "Obsolete Updates that would be declined: $declineCount"
+        } else {
+            Write-Host "Obsolete Updates Declined: $declineCount"
+        }
     } else {
         return $declineCount
     }
 }
+function Start-WsusLog {
+    <#
+    .SYNOPSIS
+    Starts a transcript log of this run and removes old logs.
+
+    .DESCRIPTION
+    Writes a transcript to $LogPath (default C:\Scripts\Logs) so unattended scheduled task runs can be reviewed.
+    Logs older than $LogRetentionDays days are deleted. A problem with logging only produces a warning. No log is written with -WhatIf.
+    Returns $true if a transcript was started.
+    #>
+    if ($NoLog -or $WhatIfPreference -or [string]::IsNullOrWhiteSpace($LogPath)) { return $false }
+
+    try {
+        $null = New-Item -Path $LogPath -ItemType Directory -Force -ErrorAction Stop
+        $logFile = Join-Path $LogPath ('Optimize-WsusServer_{0:yyyyMMdd_HHmmss}.log' -f (Get-Date))
+        $null = Start-Transcript -Path $logFile -ErrorAction Stop
+        Write-Host "Logging to $logFile"
+    } catch {
+        Write-Warning "Could not start logging to $LogPath ($($_.Exception.Message)). Continuing without a log."
+        return $false
+    }
+
+    Get-ChildItem -Path $LogPath -Filter 'Optimize-WsusServer_*.log' -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-$LogRetentionDays) } |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+
+    return $true
+}
 #-----------------------------------------------------------[Execution]------------------------------------------------------------
-# The IIS path is only needed by the IIS configuration checks
-if ($FirstRun -or $CheckConfig) {
-    $iisPath = Get-WsusIISLocalizedNamespacePath
-}
+$logStarted = Start-WsusLog
+$exitCode = 0
 
-# Check commandline parameters.
-switch($true) {
-    ($FirstRun) {
-        Write-Host "All of the following processes are highly recommended!" -ForegroundColor Blue -BackgroundColor White
+try {
+    # The IIS path is only needed by the IIS configuration checks
+    if ($FirstRun -or $CheckConfig) {
+        $iisPath = Get-WsusIISLocalizedNamespacePath
+    }
 
-        switch($true) {
-            (Confirm-Prompt "Run WSUS IIS configuration optimization?") {
-                $wsusIISConfig = Get-WsusIISConfig
-                Test-WsusIISConfig $wsusIISConfig $recommendedIISSettings
+    # Check commandline parameters.
+    switch($true) {
+        ($FirstRun) {
+            Write-Host "All of the following processes are highly recommended!" -ForegroundColor Blue -BackgroundColor White
+
+            switch($true) {
+                (Confirm-Prompt "Run WSUS IIS configuration optimization?") {
+                    $wsusIISConfig = Get-WsusIISConfig
+                    Test-WsusIISConfig $wsusIISConfig $recommendedIISSettings
+                }
+                (Confirm-Prompt "Run WSUS database optimization?") {
+                    Optimize-WsusDatabase
+                }
+                (Confirm-Prompt "Run WSUS server optimization?") {
+                    Optimize-WsusUpdates
+                }
+                (Confirm-Prompt "Create daily WSUS server optimization scheduled task?") {
+                    New-WsusMaintenanceTask('Daily')
+                }
+                (Confirm-Prompt "Create weekly WSUS database optimization scheduled task?") {
+                    New-WsusMaintenanceTask('Weekly')
+                }
+                (Confirm-Prompt "Disable device driver synchronization?") {
+                    Disable-WsusDriverSync
+                }
             }
-            (Confirm-Prompt "Run WSUS database optimization?") {
-                Optimize-WsusDatabase
-            }
-            (Confirm-Prompt "Run WSUS server optimization?") {
-                Optimize-WsusUpdates
-            }
-            (Confirm-Prompt "Create daily WSUS server optimization scheduled task?") {
-                New-WsusMaintenanceTask('Daily')
-            }
-            (Confirm-Prompt "Create weekly WSUS database optimization scheduled task?") {
-                New-WsusMaintenanceTask('Weekly')
-            }
-            (Confirm-Prompt "Disable device driver synchronization?") {
-                Disable-WsusDriverSync
-            }
+            Break
         }
-        Break
-    }
-    ($DisableDrivers) {
-        Disable-WsusDriverSync
-    }
-    ($DeclineSupersededUpdates) {
-        Decline-SupersededUpdates $true
-    }
-    ($DeepClean) {
-        Invoke-DeepClean $unneededUpdatesbyTitle $unneededUpdatesbyProductTitles
-    }
-    ($InstallDailyTask) {
-        New-WsusMaintenanceTask('Daily')
-    }
-    ($InstallWeeklyTask) {
-        New-WsusMaintenanceTask('Weekly')
-    }
-    ($CheckConfig) {
-        $wsusIISConfig = Get-WsusIISConfig
-        Test-WsusIISConfig $wsusIISConfig $recommendedIISSettings
-    }
-    ($OptimizeServer) {
-        Optimize-WsusUpdates
-    }
-    ($OptimizeDatabase) {
-        Optimize-WsusDatabase
+        ($DisableDrivers) {
+            Disable-WsusDriverSync
+        }
+        ($DeclineSupersededUpdates) {
+            Decline-SupersededUpdates $true
+        }
+        ($DeepClean) {
+            Invoke-DeepClean $unneededUpdatesbyTitle $unneededUpdatesbyProductTitles
+        }
+        ($InstallDailyTask) {
+            New-WsusMaintenanceTask('Daily')
+        }
+        ($InstallWeeklyTask) {
+            New-WsusMaintenanceTask('Weekly')
+        }
+        ($CheckConfig) {
+            $wsusIISConfig = Get-WsusIISConfig
+            Test-WsusIISConfig $wsusIISConfig $recommendedIISSettings
+        }
+        ($OptimizeServer) {
+            Optimize-WsusUpdates
+        }
+        ($OptimizeDatabase) {
+            Optimize-WsusDatabase
+        }
     }
 }
+catch {
+    # Record the failure in the log and make the scheduled task show a non-zero result
+    Write-Error "Optimize-WsusServer failed: $($_.Exception.Message)"
+    $exitCode = 1
+}
+finally {
+    if ($logStarted) {
+        try { $null = Stop-Transcript } catch { }
+    }
+}
+
+if ($exitCode -ne 0) { exit $exitCode }
